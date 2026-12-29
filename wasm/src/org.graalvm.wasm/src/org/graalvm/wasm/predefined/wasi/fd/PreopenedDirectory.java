@@ -93,8 +93,7 @@ final class PreopenedDirectory {
 
     private static String getRelativePath(TruffleFile virtualFile, TruffleFile rootPath, int rootPathLength) {
         String virtualPath = virtualFile.getPath();
-        final int virtualFileLength = virtualPath.length();
-        if (virtualFileLength == rootPathLength) {
+        if (virtualFile.equals(rootPath)) {
             return "";
         }
         if (rootPathLength == 1) {

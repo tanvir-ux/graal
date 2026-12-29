@@ -976,6 +976,113 @@ public class WasiRegressionTests {
         return entries;
     }
 
+    // Regression test for oracle/graal#15492: a one-letter file name in a preopened directory
+    // mapped as "." must not be treated as the preopened directory itself.
+    @Test
+    public void testOneLetterNameInDotPreopenedDirectoryIsNotTheDirectoryItself() throws IOException, InterruptedException {
+        Path tempRoot = Files.createTempDirectory("graal-15492-");
+        try {
+            Path preopenedDirectory = Files.createDirectory(tempRoot.resolve("dir"));
+            Path otherDirectory = Files.createDirectory(tempRoot.resolve("other"));
+            Files.writeString(preopenedDirectory.resolve("a"), "x", StandardCharsets.UTF_8);
+            Files.writeString(preopenedDirectory.resolve("ab"), "x", StandardCharsets.UTF_8);
+
+            ByteSequence binary = ByteSequence.create(compileWat("main", """
+                            (module
+                              (import "wasi_snapshot_preview1" "path_open"
+                                (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+                              (import "wasi_snapshot_preview1" "path_rename"
+                                (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+                              (import "wasi_snapshot_preview1" "path_remove_directory"
+                                (func $path_remove_directory (param i32 i32 i32) (result i32)))
+                              (memory 1)
+                              (data (i32.const 0) "a")
+                              (data (i32.const 16) "ab")
+                              (data (i32.const 32) ".")
+                              (data (i32.const 48) "/other/a")
+                              (export "memory" (memory 0))
+                              (func (export "openA") (result i32)
+                                (call $path_open
+                                  (i32.const 3)   ;; fd
+                                  (i32.const 0)   ;; dirflags: none
+                                  (i32.const 0)   ;; path pointer: "a"
+                                  (i32.const 1)   ;; path length
+                                  (i32.const 0)   ;; oflags: none
+                                  (i64.const 2)   ;; rights base: fd_read
+                                  (i64.const 0)   ;; rights inheriting: none
+                                  (i32.const 0)   ;; fdflags: none
+                                  (i32.const 64)  ;; fd address
+                                ))
+                              (func (export "openAB") (result i32)
+                                (call $path_open
+                                  (i32.const 3)
+                                  (i32.const 0)
+                                  (i32.const 16)  ;; path pointer: "ab"
+                                  (i32.const 2)
+                                  (i32.const 0)
+                                  (i64.const 2)
+                                  (i64.const 0)
+                                  (i32.const 0)
+                                  (i32.const 64)))
+                              (func (export "renameA") (result i32)
+                                (call $path_rename
+                                  (i32.const 3)   ;; old fd
+                                  (i32.const 0)   ;; old path pointer: "a"
+                                  (i32.const 1)   ;; old path length
+                                  (i32.const 4)   ;; new fd: "/other"
+                                  (i32.const 48)  ;; new path pointer: "/other/a"
+                                  (i32.const 8))) ;; new path length
+                              (func (export "removeDot") (result i32)
+                                (call $path_remove_directory
+                                  (i32.const 3)
+                                  (i32.const 32)  ;; path pointer: "."
+                                  (i32.const 1)))
+                              (func (export "renameDot") (result i32)
+                                (call $path_rename
+                                  (i32.const 3)
+                                  (i32.const 32)  ;; old path pointer: "."
+                                  (i32.const 1)
+                                  (i32.const 4)
+                                  (i32.const 48)
+                                  (i32.const 8))))
+                            """));
+
+            Context.Builder builder = Context.newBuilder(WasmLanguage.ID);
+            builder.allowExperimentalOptions(true);
+            builder.allowIO(IOAccess.ALL);
+            builder.option("wasm.Builtins", "wasi_snapshot_preview1");
+            builder.option("wasm.WasiMapDirs", ".::" + preopenedDirectory.toAbsolutePath() + ",/other::" + otherDirectory.toAbsolutePath());
+            try (Context context = builder.build()) {
+                Value exports = context.eval(Source.newBuilder(WasmLanguage.ID, binary, "main").build()).newInstance().getMember("exports");
+                assertEquals(Errno.Success.ordinal(), exports.getMember("openAB").execute().asInt());
+                assertEquals("opening one-letter file a", Errno.Success.ordinal(), exports.getMember("openA").execute().asInt());
+                assertEquals(Errno.Success.ordinal(), exports.getMember("renameA").execute().asInt());
+                assertTrue("preopened directory must stay in place", Files.isDirectory(preopenedDirectory));
+                assertTrue("file a must be renamed", Files.exists(otherDirectory.resolve("a")));
+                assertTrue("file ab must stay in the preopened directory", Files.exists(preopenedDirectory.resolve("ab")));
+                assertTrue("the renamed entry must be a file", Files.isRegularFile(otherDirectory.resolve("a")));
+            }
+
+            Path emptyDirectory = Files.createDirectory(tempRoot.resolve("empty"));
+            Path renameTarget = Files.createDirectory(tempRoot.resolve("moved"));
+            Context.Builder dotBuilder = Context.newBuilder(WasmLanguage.ID);
+            dotBuilder.allowExperimentalOptions(true);
+            dotBuilder.allowIO(IOAccess.ALL);
+            dotBuilder.option("wasm.Builtins", "wasi_snapshot_preview1");
+            dotBuilder.option("wasm.WasiMapDirs", ".::" + emptyDirectory.toAbsolutePath() + ",/other::" + renameTarget.toAbsolutePath());
+            try (Context context = dotBuilder.build()) {
+                Value exports = context.eval(Source.newBuilder(WasmLanguage.ID, binary, "main").build()).newInstance().getMember("exports");
+                assertEquals("removing . must not delete the preopened directory", Errno.Inval.ordinal(), exports.getMember("removeDot").execute().asInt());
+                assertTrue("preopened directory must survive path_remove_directory(.)", Files.isDirectory(emptyDirectory));
+                assertEquals("renaming . must not move the preopened directory", Errno.Inval.ordinal(), exports.getMember("renameDot").execute().asInt());
+                assertTrue("preopened directory must survive path_rename(.)", Files.isDirectory(emptyDirectory));
+                assertTrue("preopened directory must not be moved", !Files.exists(renameTarget.resolve("empty")));
+            }
+        } finally {
+            deleteTree(tempRoot);
+        }
+    }
+
     private static Context contextForPreopenedDirectory(Path preopenedDirectory) {
         return contextForPreopenedDirectory("test", preopenedDirectory);
     }

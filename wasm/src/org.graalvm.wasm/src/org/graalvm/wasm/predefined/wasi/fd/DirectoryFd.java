@@ -599,12 +599,36 @@ class DirectoryFd extends Fd {
         }
     }
 
+    /**
+     * Returns whether the last component of a guest path is ".".
+     * Removing or renaming such a path would act on the directory that the path denotes
+     * instead of on a child entry.
+     */
+    private static boolean lastComponentIsDot(String path) {
+        int end = path.length();
+        while (end > 0 && path.charAt(end - 1) == '/') {
+            end--;
+        }
+        if (end == 0) {
+            return false;
+        }
+        int start = end;
+        while (start > 0 && path.charAt(start - 1) != '/') {
+            start--;
+        }
+        return end - start == 1 && path.charAt(start) == '.';
+    }
+
     @Override
     public Errno pathRemoveDirectory(Node node, WasmMemory memory, int pathAddress, int pathLength) {
         if (!isSet(fsRightsBase, Rights.PathRemoveDirectory)) {
             return Errno.Notcapable;
         }
         try {
+            FdUtils.validateU32MemoryRange(memory, pathAddress, pathLength);
+            if (lastComponentIsDot(memory.readString(pathAddress, pathLength, node))) {
+                return Errno.Inval;
+            }
             final TruffleFile hostChildFile = resolveHostFile(node, memory, pathAddress, pathLength);
             if (hostChildFile == null) {
                 return Errno.Noent;
@@ -630,6 +654,10 @@ class DirectoryFd extends Fd {
             return Errno.Notcapable;
         }
         try {
+            FdUtils.validateU32MemoryRange(memory, oldPathAddress, oldPathLength);
+            if (lastComponentIsDot(memory.readString(oldPathAddress, oldPathLength, node))) {
+                return Errno.Inval;
+            }
             final TruffleFile oldHostChildFile = resolveHostFile(node, memory, oldPathAddress, oldPathLength);
             if (oldHostChildFile == null) {
                 return Errno.Noent;
